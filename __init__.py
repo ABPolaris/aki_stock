@@ -30,7 +30,7 @@ from .sources import SOURCE_LABELS
 
 plugin = Plugin(
     "aki_stock",
-    version="v0.1.4-a2",
+    version="v0.1.4",
     description="A股行情查询、自选股管理与大盘概况（AKShare）",
     config=Config,
     hot_reload=True,
@@ -38,6 +38,12 @@ plugin = Plugin(
 )
 
 _runtime: AkiStockRuntime | None = None
+
+plugin.tool_package(
+    "overview",
+    description="A股概况：上证综指、深证成指、北证50",
+    instructions="用户询问大盘、A股概况或上证/深证/北证指数时调用。",
+)
 
 
 def _set_runtime(runtime: AkiStockRuntime | None) -> None:
@@ -102,7 +108,7 @@ def _register_commands(ctx: Any) -> None:
             ("股票代码或名称", "添加或删除时提供一只股票"),
         ),
     )
-    async def _watchlist_command(command_ctx: Any) -> str:
+    async def _watchlist_command(command_ctx: Any) -> str | None:
         runtime = _runtime
         if runtime is None:
             return _NOT_READY
@@ -113,7 +119,7 @@ def _register_commands(ctx: Any) -> None:
         description="依次查询自选股列表中的全部行情",
         aliases=("自选行情", "自选股行情"),
     )
-    async def _watchlist_quotes_command(command_ctx: Any) -> str:
+    async def _watchlist_quotes_command(command_ctx: Any) -> str | None:
         runtime = _runtime
         if runtime is None:
             return _NOT_READY
@@ -166,7 +172,7 @@ def _user_id(command_ctx: Any) -> int:
         return 0
 
 
-async def _handle_quote(runtime: AkiStockRuntime, command_ctx: Any) -> str:
+async def _handle_quote(runtime: AkiStockRuntime, command_ctx: Any) -> str | None:
     args = _args(command_ctx)
     if not args:
         return _MISSING_QUOTE
@@ -197,8 +203,8 @@ async def _dispatch_background(
     command_ctx: Any,
     coroutine: Any,
     ack: str,
-) -> str:
-    """先等一小段时间；没查完就交给后台，命令立即返回。"""
+) -> str | None:
+    """先等一小段时间；没查完就交由后台发送，命令本身返回 None。"""
 
     try:
         task = runtime.create_task(coroutine)
@@ -221,11 +227,26 @@ async def _dispatch_background(
             text = "查询失败，请稍后再试。"
         await _reply_text(command_ctx, runtime, text)
 
+    if not await _send_ack(runtime, command_ctx, ack):
+        await _reply_text(command_ctx, runtime, ack)
     try:
         runtime.create_task(_send_later())
     except Exception as exc:  # pragma: no cover - 插件停止时才会走到
         runtime.log_error(f"登记后台回复失败: {type(exc).__name__}: {exc}")
-    return ack
+    return None
+
+
+async def _send_ack(runtime: AkiStockRuntime, command_ctx: Any, text: str) -> bool:
+    """通过插件发送通道发 ack，且不让它进入模型上下文。"""
+
+    kind = str(getattr(command_ctx, "kind", "") or "")
+    conv_id = getattr(command_ctx, "conv_id", None)
+    if not kind or conv_id is None:
+        return False
+    if await runtime.send_control(kind, conv_id, text):
+        return True
+    runtime.log_warning("慢查询 ack 未通过控制通道发送，退回命令回复")
+    return False
 
 
 def _task_text(runtime: AkiStockRuntime, task: asyncio.Task) -> str:
@@ -249,7 +270,7 @@ async def _reply_text(command_ctx: Any, runtime: AkiStockRuntime, text: str) -> 
         runtime.log_error(f"后台查询回复发送失败: {type(exc).__name__}: {exc}")
 
 
-async def _handle_watchlist(runtime: AkiStockRuntime, command_ctx: Any) -> str:
+async def _handle_watchlist(runtime: AkiStockRuntime, command_ctx: Any) -> str | None:
     user_id = _user_id(command_ctx)
     if user_id <= 0:
         return "无法识别当前用户，请在群聊或私聊中重新发送。"
@@ -276,7 +297,7 @@ async def _handle_watchlist(runtime: AkiStockRuntime, command_ctx: Any) -> str:
     return "未知操作。支持：列表 / 添加 / 删除 / 信息 / 帮助。"
 
 
-async def _handle_watchlist_quotes(runtime: AkiStockRuntime, command_ctx: Any) -> str:
+async def _handle_watchlist_quotes(runtime: AkiStockRuntime, command_ctx: Any) -> str | None:
     if _args(command_ctx):
         return "该指令不接受参数，请直接发送 /自选股信息。"
     user_id = _user_id(command_ctx)
@@ -285,7 +306,7 @@ async def _handle_watchlist_quotes(runtime: AkiStockRuntime, command_ctx: Any) -
     return await _query_watchlist(runtime, user_id, command_ctx)
 
 
-async def _handle_overview(runtime: AkiStockRuntime, command_ctx: Any) -> str:
+async def _handle_overview(runtime: AkiStockRuntime, command_ctx: Any) -> str | None:
     if _args(command_ctx):
         return "该指令不接受参数，请直接发送 /A股概况。"
     ack = f"正在查询 A 股概况，最多等待 {runtime.command_budget:g} 秒…"
@@ -306,6 +327,21 @@ async def _run_overview(runtime: AkiStockRuntime) -> str:
     except Exception as exc:  # pragma: no cover - 兜底
         runtime.log_error(f"A股概况查询失败: {type(exc).__name__}: {exc}")
         return "查询失败，请稍后再试。"
+
+
+@plugin.tool(
+    "a_share_overview",
+    package="overview",
+    description=(
+        "查询 A股大盘概况（上证综指、深证成指、北证50）。"
+        "对应命令 /A股概况、/大盘、/股市概况。"
+    ),
+)
+async def _overview_tool() -> str:
+    runtime = _runtime
+    if runtime is None:
+        return _NOT_READY
+    return await _run_overview(runtime)
 
 
 async def _list_watchlist(runtime: AkiStockRuntime, user_id: int) -> str:
@@ -374,7 +410,7 @@ async def _query_watchlist(
     runtime: AkiStockRuntime,
     user_id: int,
     command_ctx: Any,
-) -> str:
+) -> str | None:
     try:
         items = await watchlist.list_items(runtime, user_id)
         if not items:

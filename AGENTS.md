@@ -7,6 +7,7 @@
 - 入口是 `__init__.py` 导出的 `plugin` 实例；不要使用旧的 `setup(ctx)`、`Matcher`、`on_command`。
 - 命令在 `on_load` 里通过 `ctx.app_commands.register(...)` 注册。需要 `command_ctx.args`（已按 shell 规则切分）、`user_id`、`raw_args` 和 `/help` 的 usage/params，因此本工程不使用 `@plugin.command` 的 DSL。
 - 所有命令权限为 `0`（所有人）；不要在聊天命令里直接调用 AKShare。
+- 主 Agent 可调用的大盘工具通过 `@plugin.tool("a_share_overview", package="overview", ...)` 注册，最终名为 `aki_stock__a_share_overview`；命令别名只写进工具描述，不注册中文工具名。
 - 缺少参数、输入过多、代码/名称无效时返回明确中文提示，不发起查询、不写自选股。
 
 ## 模块边界

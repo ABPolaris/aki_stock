@@ -120,14 +120,38 @@ class FakeSleep:
 
 
 class Ctx:
-    def __init__(self, args, user_id: int = 10001) -> None:
+    def __init__(
+        self,
+        args,
+        user_id: int = 10001,
+        *,
+        kind: str = "private",
+        conv_id: str = "10001",
+    ) -> None:
         self.args = list(args)
         self.raw_args = " ".join(self.args)
         self.user_id = user_id
+        self.kind = kind
+        self.conv_id = conv_id
         self.sent: list[str] = []
 
     async def reply(self, text: str) -> None:
         self.sent.append(text)
+
+
+class FakePluginContext:
+    """记录插件控制消息发送；ack 应显式 record=False。"""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, bool | None]] = []
+
+    async def send_private(self, user_id, message, *, record=None):
+        self.sent.append((str(user_id), str(message), record))
+        return "test-message"
+
+    async def send_group(self, group_id, message, *, record=None):
+        self.sent.append((str(group_id), str(message), record))
+        return "test-message"
 
 
 def build_runtime(tmp_path, *, limit: int = 2, fail_codes=()):
@@ -363,10 +387,13 @@ async def test_slow_single_query_returns_ack_then_sends_result(tmp_path):
         sleep=FakeSleep(),
     )
     runtime.background_grace = 0.01
+    plugin_ctx = FakePluginContext()
+    runtime._ctx = plugin_ctx
     ctx = Ctx(["002456"])
 
     ack = await _handle_quote(runtime, ctx)
-    assert "正在查询" in ack
+    assert ack is None
+    assert plugin_ctx.sent == [("10001", "正在查询，最多等待 20 秒…", False)]
     assert ctx.sent == []
 
     slow.release.set()
@@ -389,10 +416,13 @@ async def test_single_query_hits_command_budget(tmp_path):
         command_budget=0.05,
     )
     runtime.background_grace = 0.01
+    plugin_ctx = FakePluginContext()
+    runtime._ctx = plugin_ctx
     ctx = Ctx(["002456"])
 
     ack = await _handle_quote(runtime, ctx)
-    assert "正在查询" in ack
+    assert ack is None
+    assert plugin_ctx.sent and plugin_ctx.sent[0][2] is False
     await runtime.wait_background()
     assert ctx.sent
     assert "0.05 秒预算" in ctx.sent[-1]
@@ -420,3 +450,29 @@ async def test_batch_query_budget_marks_remaining_refs(tmp_path):
     assert len(outcomes) == 3
     assert all(not outcome.ok for outcome in outcomes)
     assert "预算" in outcomes[-1].error
+
+
+@pytest.mark.asyncio
+async def test_overview_tool_registration_and_handler(tmp_path):
+    registration = next(
+        item
+        for item in aki_stock.plugin._tool_registrations
+        if item.name == "a_share_overview"
+    )
+    assert registration.package == "overview"
+    assert "A股概况" in registration.description
+    assert "/A股概况" in registration.description
+    assert "/大盘" in registration.description
+    assert "/股市概况" in registration.description
+    assert f"{aki_stock.plugin.name}__{registration.name}" == "aki_stock__a_share_overview"
+    assert "overview" in aki_stock.plugin._tool_packages
+
+    runtime, _, quotes, _ = build_runtime(tmp_path)
+    aki_stock._set_runtime(runtime)
+    try:
+        text = await registration.handler()
+    finally:
+        aki_stock._set_runtime(None)
+    assert "A股概况" in text
+    assert "上证综指" in text
+    assert quotes.calls == ["000001", "399001", "899050"]

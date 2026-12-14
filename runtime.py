@@ -174,6 +174,34 @@ class AkiStockRuntime:
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
+    async def send_control(self, kind: str, conv_id: str | int, text: str) -> bool:
+        """发送不进入模型上下文的控制消息（例如慢查询的 ack）。
+
+        走插件自己的 ``ctx.send_group`` / ``ctx.send_private`` 并显式
+        ``record=False``，避免宿主把“正在查询…”记成一条命令结果。
+        旧宿主不支持 ``record`` 时退回普通发送；是否成功用返回值告知调用方。
+        """
+
+        ctx = self._ctx
+        sender_name = "send_group" if kind == "group" else "send_private"
+        sender = getattr(ctx, sender_name, None)
+        if not callable(sender):
+            return False
+        try:
+            await sender(str(conv_id), text, record=False)
+            return True
+        except TypeError:
+            # 兼容参数尚未包含 record 的宿主；旧宿主没有发送历史，不会污染上下文。
+            try:
+                await sender(str(conv_id), text)
+                return True
+            except Exception as exc:  # pragma: no cover - 发送失败只记日志
+                self.log_warning(f"控制消息发送失败: {type(exc).__name__}: {exc}")
+                return False
+        except Exception as exc:  # pragma: no cover - 发送失败只记日志
+            self.log_warning(f"控制消息发送失败: {type(exc).__name__}: {exc}")
+            return False
+
     def log_warning(self, message: str) -> None:
         if self.logger is None:
             return
